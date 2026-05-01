@@ -1,0 +1,14 @@
+tensorflow==2.15.0
+tensorflow-model-optimization==0.7.5
+numpy>=1.23.5,<2.0
+opencv-python-headless
+albumentations
+pandas
+matplotlib
+seaborn
+scikit-learn
+psutil
+memory_profiler
+jupyter
+gradio>=5.9,<6
+Pillow>=10.0.0

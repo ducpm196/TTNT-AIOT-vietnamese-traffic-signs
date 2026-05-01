@@ -1,0 +1,52 @@
+# Mount repo at /app: default --data-root data (ImageFolder under data/ if no data/train/).
+services:
+  benchmark:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.benchmark
+    working_dir: /app
+    volumes:
+      - ..:/app
+    cpus: "1.0"
+    # Edge-style cap (raise e.g. mem_limit: "2g" if OOM when test set is large)
+    mem_limit: "1g"
+    # One-shot benchmark (no REPL); override: docker compose run benchmark python src/evaluate.py --help
+    stdin_open: false
+    tty: false
+    environment:
+      TF_CPP_MIN_LOG_LEVEL: "2"
+      PYTHONDONTWRITEBYTECODE: "1"
+      # Writable artifacts on host mount; data_loader writes classes.json here
+      ARTIFACTS_DIR: artifacts
+    command:
+      - python
+      - src/evaluate.py
+      - --data-root
+      - data
+      - --csv-out
+      - artifacts/benchmark_results.csv
+
+  demo_app:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.benchmark
+    working_dir: /app
+    volumes:
+      - ..:/app
+    cpus: "1.0"
+    mem_limit: "2g"
+    stdin_open: false
+    tty: false
+    ports:
+      - "7860:7860"
+    environment:
+      TF_CPP_MIN_LOG_LEVEL: "2"
+      PYTHONDONTWRITEBYTECODE: "1"
+      ARTIFACTS_DIR: artifacts
+    command:
+      - python
+      - src/app_demo.py
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "7860"

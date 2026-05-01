@@ -1,0 +1,16 @@
+# Inference/benchmark only (CPU). Host training uses requirements.txt (full TF / optional GPU).
+FROM python:3.10-slim
+
+WORKDIR /app
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    TF_CPP_MIN_LOG_LEVEL=2
+
+COPY docker/requirements-benchmark.txt /tmp/requirements.txt
+
+RUN pip install --upgrade pip \
+    && pip install -r /tmp/requirements.txt
+
+# Repo is bind-mounted at /app in docker-compose; default matches compose `command`.
+CMD ["python", "src/evaluate.py", "--data-root", "data"]

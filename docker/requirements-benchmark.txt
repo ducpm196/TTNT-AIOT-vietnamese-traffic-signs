@@ -1,0 +1,9 @@
+# CPU image: evaluate (data_loader) + Gradio demo (app_demo). OpenCV + Albumentations required for imports.# Align major versions with repo requirements.txt where practical.
+tensorflow-cpu==2.15.0
+numpy>=1.23.5,<2.0
+opencv-python-headless
+albumentations
+pandas
+scikit-learn
+gradio>=5.9,<6
+Pillow>=10.0.0
