@@ -12,6 +12,8 @@ Pipeline **huấn luyện baseline (Keras H5)** → **PTQ / QAT TensorFlow Lite 
 
 Tài liệu **từng bước, giải thích lý do, FAQ** (báo cáo / hướng dẫn tái hiện): **[docs/BAO_CAO_DO_AN_HUONG_DAN.md](docs/BAO_CAO_DO_AN_HUONG_DAN.md)**.
 
+**Người mới — lộ trình học & kiến thức cốt lõi:** bắt đầu tại **[docs/knowledge/00-LEARNING-PATH.md](docs/knowledge/00-LEARNING-PATH.md)** và mục lục **[docs/knowledge/README.md](docs/knowledge/README.md)** (khái niệm PTQ/QAT, hợp đồng `data/`, quy trình phase 1→7, suy luận/benchmark).
+
 ---
 
 ## Yêu cầu môi trường
@@ -153,6 +155,7 @@ URL: `http://localhost:7860`. Service `demo_app` dùng cùng image `Dockerfile.b
 | `notebooks/visualization.ipynb` | Biểu đồ từ CSV |
 | `docker/` | Image benchmark CPU + `docker-compose.yml` |
 | `docs/BAO_CAO_DO_AN_HUONG_DAN.md` | Hướng dẫn chi tiết + phụ lục |
+| `docs/knowledge/` | Lộ trình học, khái niệm cốt lõi, hợp đồng dữ liệu/suy luận ([README](docs/knowledge/README.md)) |
 | `tests/test_evaluate.py` | Kiểm thử tối thiểu cho benchmark helpers |
 | `tests/test_sign_labels.py` | Kiểm thử map nhãn ba ngôn ngữ |
 
@@ -182,5 +185,7 @@ Dataset tham chiếu thường dùng: **Vietnamese Traffic Signs** trên Kaggle 
 
 ## Liên hệ tài liệu dài
 
+- **Lộ trình & kiến thức rút gọn (phase, khái niệm, hợp đồng dữ liệu):** [docs/knowledge/00-LEARNING-PATH.md](docs/knowledge/00-LEARNING-PATH.md), hub [docs/knowledge/README.md](docs/knowledge/README.md)
+- **Sơ đồ gọi hàm & thứ tự thực thi (`src/`):** [docs/knowledge/05-code-execution-map.md](docs/knowledge/05-code-execution-map.md)
 - Báo cáo / hướng dẫn tái hiện đầy đủ: [docs/BAO_CAO_DO_AN_HUONG_DAN.md](docs/BAO_CAO_DO_AN_HUONG_DAN.md)  
 - Kế hoạch phase (tham chiếu nội bộ): `.cursor/plans/traffic_sign_quantization_plan_6b7d3937.plan.md`

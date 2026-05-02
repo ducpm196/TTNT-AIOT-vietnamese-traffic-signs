@@ -4,6 +4,8 @@
 **Phiên bản tài liệu:** 1.1 (cập nhật Phase 7 — Gradio `app_demo`, `sign_labels`, Docker `demo_app`; bám code repo)  
 **Đối tượng:** Sinh viên có thể chưa quen Deep Learning / Docker; có thể làm lại từng bước theo thứ tự Phase 1 → **7**.
 
+**Lộ trình đọc ngắn (kiến thức cốt lõi + checklist phase):** [docs/knowledge/00-LEARNING-PATH.md](knowledge/00-LEARNING-PATH.md) và hub [docs/knowledge/README.md](knowledge/README.md).
+
 **Ước lượng độ dài khi in (A4, font 11–12pt, có bảng):** khoảng **22–40 trang** tùy mật độ (đã gồm Phase 7 + phụ lục); tài liệu gốc ~3000+ từ và các phụ lục mở rộng bên dưới. **Trần 40 trang:** chèn screenshot + bảng kết quả riêng của bạn có thể vượt — khi đó tách phụ lục ra file riêng hoặc rút phần “Câu hỏi thường gặp”.
 
 ---
