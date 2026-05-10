@@ -10,8 +10,9 @@ Mỗi phase có **đầu vào**, **lệnh tham chiếu**, **artifact / kết qu�
 
 | Mục | Nội dung |
 |-----|----------|
-| **Mục tiêu** | Python 3.10, dependency cố định (`requirements.txt`), tuỳ chọn Docker cho benchmark CPU. |
+| **Mục tiêu** | Python 3.10, dependency cố định (`requirements.txt` — gồm wheel `nvidia-*-cu12` cho GPU Linux/WSL2), tuỳ chọn Docker cho benchmark CPU. |
 | **Lệnh** | `pip install -r requirements.txt`; Docker: build/run theo `docker/docker-compose.yml`. |
+| **GPU (WSL2 / Linux)** | Trước khi chạy `python src/train.py` hoặc `./scripts/run_full_pipeline.sh`: `source scripts/tf_gpu_env.sh` (đặt `LD_LIBRARY_PATH` cho `libcuda` WSL + thư viện CUDA trong `.venv`). Chi tiết: [README](../../README.md). |
 | **DoD** | `import tensorflow` thành công; TF version khớp README (2.15.x). Docker (nếu dùng): image build được. |
 
 ---
@@ -22,6 +23,7 @@ Mỗi phase có **đầu vào**, **lệnh tham chiếu**, **artifact / kết qu�
 |-----|----------|
 | **Đầu vào** | Ảnh dưới `data/` đúng [02-data-contracts](02-data-contracts.md). |
 | **Code chính** | [`data_loader.py`](../../src/data_loader.py) — `discover_dataset`, `get_datasets`, augment train / preprocess val-test. |
+| **Tùy chọn ghi split ra đĩa** | [`materialize_stratified_split.py`](../../src/materialize_stratified_split.py) hoặc bước đầu [`run_full_pipeline.sh`](../../scripts/run_full_pipeline.sh): tạo `data/train|val|test` stratified **70/15/15** (seed 42) khớp logic `discover_dataset` — symlink ảnh (tiết kiệm dung lượng). |
 | **Artifact** | `artifacts/classes.json` (tạo khi chạy pipeline dùng `get_datasets`). |
 | **DoD** | Train/val có ảnh; số lớp > 1; không crash `discover_dataset`. |
 
@@ -31,8 +33,8 @@ Mỗi phase có **đầu vào**, **lệnh tham chiếu**, **artifact / kết qu�
 
 | Mục | Nội dung |
 |-----|----------|
-| **Lệnh** | `python src/train.py --data-root data --epochs 50 --batch-size 32 --lr 1e-4` (tuỳ chỉnh). Cờ `--backbone-trainable` nếu unfrozen MobileNet. |
-| **Artifact** | `artifacts/mobilenet_base.h5` (best checkpoint theo `val_accuracy`). Thư mục `logs/` nếu TensorBoard. |
+| **Lệnh** | `python src/train.py --data-root data --epochs 50 --batch-size 32 --lr 1e-4` (tuỳ chỉnh). `--backbone mobilenet_v1|mobilenet_v2` (mặc định v1 / env `BACKBONE`). `--no-balance-train` / `--balance-max-ratio` tắt hoặc giới hạn oversampling lớp thiểu. |
+| **Artifact** | `artifacts/mobilenet_base.h5` (best checkpoint theo `val_accuracy`), `artifacts/train_backbone.json` (backbone đã train). Thư mục `logs/` nếu TensorBoard. |
 | **DoD** | File `.h5` tồn tại; `classes.json` nhất quán với tập train. |
 
 ---
@@ -61,9 +63,9 @@ Mỗi phase có **đầu vào**, **lệnh tham chiếu**, **artifact / kết qu�
 
 | Mục | Nội dung |
 |-----|----------|
-| **Lệnh** | `python src/evaluate.py --data-root data --csv-out artifacts/benchmark_results.csv --warmup 10` (mặc định đường dẫn H5/PTQ/QAT như README). |
+| **Lệnh** | `python src/evaluate.py --data-root data --csv-out artifacts/benchmark_results.csv --warmup 10` (thêm `--report-out artifacts/evaluation_report.md` nếu cần báo cáo Markdown). Mặc định đường dẫn H5/PTQ/QAT: README. |
 | **Đặc biệt** | `load_test_batches` gọi `get_datasets(..., include_train=False)` — **không** build pipeline augment train; nếu không có test thì **dùng val làm test** ([`data_loader`](../../src/data_loader.py)). |
-| **Artifact** | `artifacts/benchmark_results.csv` — cột: `Model`, `Accuracy`, `Latency_ms`, `RAM_MB`, `Model_Size_MB`. |
+| **Artifact** | `artifacts/benchmark_results.csv` — cột: `Model`, `Accuracy`, `F1_macro`, `F1_weighted`, `Latency_ms`, `RAM_MB`, `Model_Size_MB`. Tuỳ chọn `artifacts/evaluation_report.md`. |
 | **DoD** | CSV ghi được ít nhất một dòng model (sau khi có file trọng số tương ứng). |
 
 **Đo RAM:** `RAM_MB` là **trung bình peak `tracemalloc`** sau warmup — không phải RSS process đầy đủ (xem [04-inference-contract](04-inference-contract.md)).
@@ -77,9 +79,19 @@ Mỗi phase có **đầu vào**, **lệnh tham chiếu**, **artifact / kết qu�
 | Mục | Nội dung |
 |-----|----------|
 | **Đầu vào** | `artifacts/benchmark_results.csv`. |
-| **Thao tác** | Mở `notebooks/visualization.ipynb`, chạy toàn bộ. |
-| **Artifact** | PNG biểu đồ trong `artifacts/` (theo notebook). |
-| **DoD** | Biểu đồ xuất ra không lỗi. |
+| **Thao tác** | Mở `notebooks/visualization.ipynb`, **Run All** — hoặc từ root: `MPLBACKEND=Agg jupyter nbconvert --execute notebooks/visualization.ipynb --inplace`. |
+| **CWD** | Notebook tự tìm repo root (có `artifacts/benchmark_results.csv`) khi chạy từ **root repo** hoặc **`notebooks/`**. |
+| **Artifact** | `acc_chart.png`, `f1_chart.png`, `mem_chart.png`, `tradeoff_chart.png` trong `artifacts/`. |
+| **DoD** | Bốn file PNG tạo được, không lỗi validate cột/model trong notebook. |
+
+---
+
+### Pipeline một lệnh (tùy chọn)
+
+| Mục | Nội dung |
+|-----|----------|
+| **Script** | [`run_full_pipeline.sh`](../../scripts/run_full_pipeline.sh) — `source scripts/tf_gpu_env.sh` → materialize (nếu `data/val/` chưa có ảnh) → train → PTQ → QAT → evaluate (CSV + Markdown). |
+| **Biến** | `DATA_ROOT`, `EPOCHS`, `BATCH_SIZE`, `QAT_*`, `MATERIALIZE=0`, `FORCE_MATERIALIZE=1` — xem README. |
 
 ---
 
@@ -123,6 +135,7 @@ flowchart LR
     t1[mobilenet_ptq.tflite]
     t2[mobilenet_qat.tflite]
     csv[benchmark_results.csv]
+    rep[evaluation_report.md]
     cj[classes.json]
   end
   imgs --> dl
@@ -138,4 +151,5 @@ flowchart LR
   t1 --> ev
   t2 --> ev
   ev --> csv
+  ev --> rep
 ```

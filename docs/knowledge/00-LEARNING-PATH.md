@@ -20,7 +20,7 @@ Tài liệu này trả lời: *đọc gì trước, khi nào chạy lệnh thậ
 1. Cài Python 3.10, venv, `pip install -r requirements.txt` theo [README](../../README.md).
 2. (Tuỳ chọn) Cài Docker nếu sẽ chạy benchmark CPU cô lập — xem [03-pipeline-phases](03-pipeline-phases.md) Phase 1 & 5.
 
-**Thực hành:** `python -c "import tensorflow as tf; print(tf.__version__)"` khớp `requirements.txt` (2.15.x).
+**Thực hành:** `python -c "import tensorflow as tf; print(tf.__version__)"` khớp `requirements.txt` (2.15.x). Trên WSL2 có GPU: sau `source scripts/tf_gpu_env.sh`, `tf.config.list_physical_devices("GPU")` nên thấy GPU (xem [README](../../README.md)).
 
 ## Bước 3 — Chạy pipeline theo thứ tự (1–2 ngày, có GPU khuyến nghị)
 

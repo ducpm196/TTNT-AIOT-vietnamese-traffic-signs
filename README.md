@@ -5,7 +5,7 @@ Pipeline **huấn luyện baseline (Keras H5)** → **PTQ / QAT TensorFlow Lite 
 | Thành phần | Phiên bản / ghi chú |
 |-------------|---------------------|
 | Python | **3.10** (khuyến nghị) |
-| TensorFlow (host train) | **2.15.0** (`requirements.txt`) |
+| TensorFlow (host train) | **2.15.0** + **NVIDIA CUDA 12.2 pip wheels** (`requirements.txt`) — GPU trên WSL2/Linux cần `source scripts/tf_gpu_env.sh` trước khi chạy Python (xem mục WSL2 GPU bên dưới) |
 | TensorFlow Model Optimization | **0.7.5** |
 | TensorFlow (Docker benchmark / demo) | **tensorflow-cpu 2.15.0** (`docker/requirements-benchmark.txt`) |
 | Gradio + Pillow (Phase 7) | **Gradio 5.9+** (`gradio>=5.9,<6`), **Pillow ≥ 10** — tránh Gradio 4.44 với `huggingface_hub` mới (lỗi `HfFolder`) |
@@ -34,7 +34,20 @@ pip install -U pip
 pip install -r requirements.txt
 ```
 
-Biến môi trường tùy chọn: `DATA_ROOT` (mặc định `data`), `ARTIFACTS_DIR` (mặc định `artifacts` — dùng khi ghi `classes.json` từ `get_datasets`).
+### WSL2 / Linux — bật GPU cho TensorFlow
+
+`pip install tensorflow==2.15.0` **không** kèm thư viện CUDA/cuDNN; repo đã ghim các gói `nvidia-*-cu12` trong `requirements.txt`. Sau khi cài xong, **trước mỗi phiên train / evaluate trên GPU** (hoặc dùng `./scripts/run_full_pipeline.sh` đã tự `source`):
+
+```bash
+source scripts/tf_gpu_env.sh
+python -c "import tensorflow as tf; print(tf.config.list_physical_devices('GPU'))"
+```
+
+Kỳ vọng: danh sách có `PhysicalDevice(..., device_type='GPU')`. Script thêm `/usr/lib/wsl/lib` (libcuda từ driver Windows) và các thư mục `lib` của wheel NVIDIA trong `.venv`.
+
+**Lưu ý:** `tensorflow[and-cuda]==2.15.0` trên PyPI hiện kéo `tensorrt-libs` không còn wheel phù hợp → lỗi `ResolutionImpossible`; vì vậy repo dùng `tensorflow` + các gói `nvidia-*` tách riêng (không cần TensorRT để train).
+
+Biến môi trường tùy chọn: `DATA_ROOT` (mặc định `data`), `ARTIFACTS_DIR` (mặc định `artifacts` — dùng khi ghi `classes.json` từ `get_datasets`), `BALANCE_TRAIN` (`0`/`false` để tắt oversample lớp thiểu trên tập train), `BALANCE_MAX_RATIO` (hệ số nhân tối đa mỗi lớp trước khi trần theo lớp đông nhất, mặc định `3.0`), `BACKBONE` (`mobilenet_v1` hoặc `mobilenet_v2` — tham số CLI ghi đè khi chạy `train.py`).
 
 ---
 
@@ -46,9 +59,12 @@ Tất cả lệnh sau giả định **đang ở thư mục gốc repo** và đã
 
 ```bash
 python src/train.py --data-root data --epochs 50 --batch-size 32 --lr 1e-4
+# Tuỳ chọn: MobileNetV2, tắt balance train, hoặc chỉnh max_ratio
+python src/train.py --backbone mobilenet_v2 --no-balance-train
+python src/train.py --balance-max-ratio 2.5
 ```
 
-**Ra:** `artifacts/mobilenet_base.h5`, log TensorBoard trong `logs/` (nếu bật callback).
+**Ra:** `artifacts/mobilenet_base.h5`, `artifacts/train_backbone.json` (backbone dùng cho preprocess), log TensorBoard trong `logs/`. Sau `fit`, script **load lại checkpoint tốt nhất** theo `val_accuracy` để trạng thái in-memory khớp file H5.
 
 ### 2. PTQ → TFLite INT8
 
@@ -69,11 +85,24 @@ python src/quantize_qat.py --data-root data --epochs 2 --batch-size 16 --lr 1e-5
 ### 4. Benchmark (host CPU/GPU theo TF)
 
 ```bash
-python src/evaluate.py --data-root data --csv-out artifacts/benchmark_results.csv --warmup 10
+python src/evaluate.py --data-root data --csv-out artifacts/benchmark_results.csv --warmup 10 \
+  --report-out artifacts/evaluation_report.md
 ```
 
-**Ra:** `artifacts/benchmark_results.csv` (cột: `Model`, `Accuracy`, `Latency_ms`, `RAM_MB`, `Model_Size_MB`).  
+**Ra:** `artifacts/benchmark_results.csv` (cột: `Model`, `Accuracy`, `F1_macro`, `F1_weighted`, `Latency_ms`, `RAM_MB`, `Model_Size_MB`) và tùy chọn **`artifacts/evaluation_report.md`** (tóm tắt meta + bảng metrics). Preprocess đầu vào khớp `train_backbone.json` (hoặc `--backbone`).  
 **Lưu ý:** `RAM_MB` là **trung bình peak `tracemalloc`** sau warmup (không phải RSS toàn process). Thiếu file model → dòng tương ứng bị bỏ qua.
+
+### 4b. Pipeline đầy đủ (một lệnh)
+
+Sau khi đã có ảnh dưới `data/` (ImageFolder lồng nhau **hoặc** đã có `data/train/`, `data/val/`), từ thư mục gốc repo:
+
+```bash
+./scripts/run_full_pipeline.sh
+```
+
+Script **tự** `source scripts/tf_gpu_env.sh` (WSL2 GPU), **ghi** `data/train`, `data/val`, `data/test` theo **70/15/15 stratified** nếu `data/val/` chưa có ảnh (bước `src/materialize_stratified_split.py`), rồi train → PTQ → QAT → evaluate.
+
+Biến môi trường tùy chọn: `DATA_ROOT`, `EPOCHS`, `BATCH_SIZE`, `QAT_EPOCHS`, `QAT_BATCH_SIZE`, **`MATERIALIZE=0`** (bỏ bước ghi split ra đĩa), **`FORCE_MATERIALIZE=1`** (xóa `train/val/test` rồi tạo lại split), **`MATERIALIZE_COPY=1`** (copy thay vì symlink ảnh khi materialize).
 
 ### 5. Benchmark trong Docker (CPU, giới hạn tài nguyên)
 
@@ -82,7 +111,7 @@ docker compose -f docker/docker-compose.yml build benchmark
 docker compose -f docker/docker-compose.yml run --rm benchmark
 ```
 
-Compose mount **cả repo** vào `/app`, `cpus: 1.0`, `mem_limit: 1g`, chạy `python src/evaluate.py …`. Nếu OOM với tập ảnh lớn, tăng `mem_limit` trong [docker/docker-compose.yml](docker/docker-compose.yml).
+Compose mount **cả repo** vào `/app`, `cpus: 1.0`, `mem_limit: 1g`, chạy `python src/evaluate.py …` với `--report-out artifacts/evaluation_report.md`. Có thể đặt biến môi trường **`BACKBONE=mobilenet_v2`** (hoặc `mobilenet_v1`) khi `docker compose run` nếu khớp với lần train. Nếu OOM với tập ảnh lớn, tăng `mem_limit` trong [docker/docker-compose.yml](docker/docker-compose.yml).
 
 ### 6. Trực quan hóa (Phase 6)
 
@@ -91,7 +120,7 @@ cd notebooks
 jupyter notebook visualization.ipynb
 ```
 
-Chạy **Run All**: đọc `artifacts/benchmark_results.csv`, xuất `artifacts/acc_chart.png`, `mem_chart.png`, `tradeoff_chart.png`.
+Chạy **Run All** (hoặc từ repo root: `jupyter nbconvert --execute notebooks/visualization.ipynb --inplace`): đọc `artifacts/benchmark_results.csv`, xuất `artifacts/acc_chart.png`, `f1_chart.png`, `mem_chart.png`, `tradeoff_chart.png`. Notebook tự tìm repo root khi cwd là `notebooks/` **hoặc** thư mục gốc repo.
 
 ---
 
@@ -107,7 +136,7 @@ Chạy **Run All**: đọc `artifacts/benchmark_results.csv`, xuất `artifacts/
 
 **Giao diện (`src/app_demo.py`):** Gradio **Blocks** — chọn phiên bản mô hình, ảnh (upload/webcam), nút **Phân tích** (top-3 + độ trễ ms), nút **So sánh tất cả mô hình** (bảng Top-1 + confidence + latency). Phía dưới: khối **so sánh inference trên ảnh** (DataFrame), sau đó khối **bảng benchmark** đọc `artifacts/benchmark_results.csv` nếu có (kèm hướng dẫn chạy `evaluate.py` nếu thiếu).
 
-**Kỹ thuật:** Tiền xử lý giống train/benchmark (resize 224, `mobilenet.preprocess_input`). TFLite dùng `evaluate.predict_tflite` (quantize round+clip, dequant **logits**) rồi softmax trong demo; Keras dùng `evaluate.predict_keras`. Lazy-load từng backend để giảm RAM lúc khởi động.
+**Kỹ thuật:** Tiền xử lý giống train/benchmark (resize 224, `preprocess_for_backbone` theo `train_backbone.json` / `--backbone`). TFLite dùng `evaluate.predict_tflite` (quantize round+clip, dequant **logits**) rồi softmax trong demo; Keras dùng `evaluate.predict_keras`. Khởi động demo kiểm tra **số lớp** trùng `classes.json` với kích thước đầu ra mô hình. Lazy-load từng backend để giảm RAM lúc khởi động.
 
 **Host:**
 
@@ -119,7 +148,7 @@ python src/app_demo.py --host 0.0.0.0 --port 7860
 
 | Tham số | Mặc định |
 |---------|----------|
-| `--classes` | `artifacts/classes.json` |
+| `--classes` | Mặc định: `$ARTIFACTS_DIR/classes.json` (thường `artifacts/classes.json`) |
 | `--qat` | `artifacts/mobilenet_qat.tflite` |
 | `--ptq` | `artifacts/mobilenet_ptq.tflite` |
 | `--base-h5` | `artifacts/mobilenet_base.h5` |
@@ -153,7 +182,7 @@ URL: `http://localhost:7860`. Service `demo_app` dùng cùng image `Dockerfile.b
 | `src/sign_labels.py` | Map mã lớp → (tiếng Việt, tiếng Anh) từ `data/classes*.txt` |
 | `data/classes.txt` (+ `_vie`, `_en`) | Mã biển và mô tả song ngữ (cùng số dòng; dùng với `sign_labels` / Phase 7) |
 | `notebooks/visualization.ipynb` | Biểu đồ từ CSV |
-| `docker/` | Image benchmark CPU + `docker-compose.yml` |
+| `scripts/run_full_pipeline.sh` | Train → PTQ → QAT → `evaluate.py` (CSV + `evaluation_report.md`) |
 | `docs/BAO_CAO_DO_AN_HUONG_DAN.md` | Hướng dẫn chi tiết + phụ lục |
 | `docs/knowledge/` | Lộ trình học, khái niệm cốt lõi, hợp đồng dữ liệu/suy luận ([README](docs/knowledge/README.md)) |
 | `tests/test_evaluate.py` | Kiểm thử tối thiểu cho benchmark helpers |

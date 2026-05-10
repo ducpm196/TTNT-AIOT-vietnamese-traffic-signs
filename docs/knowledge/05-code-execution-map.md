@@ -8,7 +8,7 @@ Tất cả đường dẫn module giả định làm việc từ **thư mục g�
 
 ## 1. Phụ thuộc giữa các file `src/`
 
-Các file chạy trực tiếp: `train.py`, `quantize_ptq.py`, `quantize_qat.py`, `evaluate.py`, `app_demo.py`. Module dùng chung: `data_loader.py`, `model.py`, `sign_labels.py`. `evaluate.py` vừa là **entry** (`python src/evaluate.py` cho benchmark) vừa là **thư viện** (Gradio `import evaluate` dùng `predict_keras` / `predict_tflite`); benchmark **không** dùng `sign_labels` (chỉ cần nhãn số cho accuracy).
+Các file chạy trực tiếp: `train.py`, `quantize_ptq.py`, `quantize_qat.py`, `evaluate.py`, `app_demo.py`, và tùy chọn `materialize_stratified_split.py` (ghi `data/train|val|test` ra đĩa). Module dùng chung: `data_loader.py`, `model.py`, `sign_labels.py`. `evaluate.py` vừa là **entry** (`python src/evaluate.py` cho benchmark) vừa là **thư viện** (Gradio `import evaluate` dùng `predict_keras` / `predict_tflite`); benchmark **không** dùng `sign_labels` (chỉ cần nhãn số cho accuracy / F1).
 
 Sơ đồ dưới tách **chạy script** vs **API suy luận** dùng lại.
 
@@ -54,6 +54,7 @@ Thứ tự người dùng chạy và **file đầu ra chính** (để đặt ng�
 ```mermaid
 flowchart LR
   tr[train.py] --> h5["mobilenet_base.h5"]
+  tr --> tb["train_backbone.json"]
   h5 --> ptq[quantize_ptq.py]
   h5 --> qat[quantize_qat.py]
   ptq --> t1["mobilenet_ptq.tflite"]
@@ -62,6 +63,7 @@ flowchart LR
   t1 --> ev
   t2 --> ev
   ev --> csv["benchmark_results.csv"]
+  ev --> md["evaluation_report.md optional"]
   h5 --> ap[app_demo.py]
   t1 --> ap
   t2 --> ap
@@ -71,14 +73,15 @@ flowchart LR
 
 ## 3. `train.py` — thứ tự thực thi
 
-1. `main()` parse CLI (`--data-root`, `--epochs`, `--batch-size`, `--lr`, `--backbone-trainable`).
+1. `main()` parse CLI (`--data-root`, `--epochs`, `--batch-size`, `--lr`, `--backbone-trainable`, `--backbone`, `--no-balance-train`, `--balance-max-ratio`).
 2. `_enable_gpu_memory_growth()` (nếu có GPU).
 3. `_ensure_dirs()` tạo `artifacts/`, `logs/`.
-4. `get_datasets(data_root, batch_size)` → xem mục 7 (bên trong gọi `discover_dataset`, ghi `classes.json`, build `tf.data`).
-5. `train_ds` / `val_ds` map thêm one-hot theo `num_classes` từ `meta["num_classes"]`.
-6. `build_model(num_classes, backbone_trainable)` → `model.compile` (Adam, `CategoricalCrossentropy`, `accuracy`).
-7. `model.fit(..., callbacks=[ModelCheckpoint → artifacts/mobilenet_base.h5, EarlyStopping, TensorBoard])`.
-8. Nếu checkpoint chưa tồn tại thì `model.save(ckpt_path)`.
+4. `get_datasets(..., backbone=args.backbone, balance_train=...)` → `discover_dataset`, ghi `classes.json`, build `tf.data` (có thể balance train paths).
+5. `ensure_validation_nonempty(meta)` — thoát nếu val rỗng.
+6. `train_ds` / `val_ds` map thêm one-hot theo `num_classes` từ `meta["num_classes"]`.
+7. `build_model(num_classes, backbone_trainable, backbone=args.backbone)` → `model.compile` (Adam, `CategoricalCrossentropy`, `accuracy`).
+8. `model.fit(..., callbacks=[ModelCheckpoint → artifacts/mobilenet_base.h5, EarlyStopping, TensorBoard])`.
+9. Reload checkpoint tốt nhất từ H5 nếu file tồn tại; ghi `artifacts/train_backbone.json`.
 
 ```mermaid
 flowchart TB
@@ -90,6 +93,7 @@ flowchart TB
   m0 --> m6[compile]
   m0 --> m7[model.fit + callbacks]
   m3 --> d0["discover_dataset ..."]
+  m3 --> m3b[ensure_validation_nonempty]
   m3 --> w0["_write_classes.json"]
   m3 --> mk["_make_dataset_from_paths"]
 ```
@@ -145,8 +149,8 @@ flowchart TB
    - `get_datasets(..., include_train=False)` → train_ds rỗng, không build pipeline augment;
    - duyệt `test_ds` (hoặc val nếu không có test — logic trong `get_datasets`) thành list `(image_np, label_int)`.
 3. Với mỗi file model tồn tại: load Keras hoặc `Interpreter` TFLite → bọc `predict_fn` gọi `predict_keras` hoặc `predict_tflite`.
-4. `benchmark_model(name, predict_fn, batches, warmup)` — warmup rồi đo latency + `tracemalloc` peak (trung bình), accuracy trên toàn ảnh.
-5. `DataFrame.to_csv` các cột cố định (`Model`, `Accuracy`, `Latency_ms`, `RAM_MB`, `Model_Size_MB`).
+4. `benchmark_model(name, predict_fn, batches, warmup)` — warmup rồi đo latency + `tracemalloc` peak (trung bình), accuracy / F1 trên toàn ảnh.
+5. `DataFrame` cột cố định → `to_csv` (fallback `_host.csv` nếu `PermissionError`); tuỳ chọn `write_evaluation_report_md` khi có `--report-out`.
 
 ```mermaid
 flowchart TB
@@ -156,7 +160,7 @@ flowchart TB
   e0 --> e4{each model file exists}
   e4 --> e5[predict_keras hoặc predict_tflite]
   e5 --> e6["benchmark_model"]
-  e6 --> e7[to_csv]
+  e6 --> e7[to_csv optional report md]
 ```
 
 ---
@@ -174,7 +178,7 @@ flowchart TB
    - **Không** có `val/` nhưng **có** `test/`: giữ nguyên train paths đã thu thập, dựng `val` bằng cách hold-out ~10% mỗi lớp từ train (phần `else` khi `val_r is None` và `test_r is not None`).
 5. Nếu có thư mục **`test/`**: đọc test, kiểm tra tên lớp khớp train. Nếu không có `test/`, danh sách test rỗng — `get_datasets` sẽ dùng val làm tập đánh giá (xem [`data_loader.py`](../../src/data_loader.py)).
 
-**`get_datasets`** gọi `discover_dataset`, `_write_classes_json` → `artifacts/classes.json`, rồi `_make_dataset_from_paths` (train có augment qua `_tf_augment_train`, val/test chỉ `_tf_preprocess_eval`). `include_train=False` thì train_ds rỗng (evaluate, representative).
+**`get_datasets`** gọi `discover_dataset`, `_write_classes_json` → `artifacts/classes.json`, rồi (khi `include_train=True` và bật balance) **`_balance_train_data`** trên list train — `meta["train"]`, `meta["train_num_samples_raw"]`, `meta["train_num_samples_effective"]` phản ánh đúng list đã dùng cho `train_ds`. Với `include_train=False` **không** chạy balance (tiết kiệm CPU); `meta["train"]` giữ nguyên tập gốc. Tham số `backbone` chọn `preprocess_input` MobileNet v1/v2 cho toàn pipeline val/test trong lần gọi đó. `_make_dataset_from_paths` dùng augment train / preprocess eval tương ứng.
 
 ```mermaid
 flowchart TB
@@ -198,11 +202,11 @@ flowchart TB
 
 ## 8. `app_demo.py` — thứ tự thực thi
 
-1. Parse CLI (`--classes`, `--base-h5`, `--ptq`, `--qat`, `--benchmark-csv`, `--codes-txt`, `--vie-txt`, `--en-txt`, `--host`, `--port`).
+1. Parse CLI (`--classes`, `--base-h5`, `--ptq`, `--qat`, `--benchmark-csv`, `--codes-txt`, `--vie-txt`, `--en-txt`, `--host`, `--port`, `--backbone`).
 2. `load_class_names(classes.json)` — đọc `class_indices`.
 3. `load_trilingual_sign_map(codes, vie, en)` — map mã → (VN, EN).
 4. Lọc danh sách model `(label, path, kind)` chỉ những file tồn tại.
-5. `ModelHub` lazy-load TFLite/Keras; `DemoApp` gọi `preprocess_batch` (resize 224 + `preprocess_input`) → `hub.predict_probs` → `evaluate.predict_tflite` (rồi `_softmax_row` trên logits) hoặc `evaluate.predict_keras` (đã softmax).
+5. `preprocess_batch` (resize 224 + `preprocess_for_backbone` theo `--backbone` / `train_backbone.json`) → `hub.predict_probs` → `evaluate.predict_tflite` (rồi `_softmax_row` trên logits) hoặc `evaluate.predict_keras` (đã softmax).
 6. `gr.Blocks` + `iface.launch`.
 
 ```mermaid

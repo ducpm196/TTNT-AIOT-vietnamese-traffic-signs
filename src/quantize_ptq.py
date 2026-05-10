@@ -14,7 +14,7 @@ if str(_SRC) not in sys.path:
 import tensorflow as tf
 from tensorflow import keras
 
-from data_loader import representative_dataset_from_val
+from data_loader import read_saved_backbone, representative_dataset_from_val
 
 
 def _file_size(path: Path) -> int:
@@ -39,11 +39,19 @@ def main() -> None:
         default=150,
         help="Number of validation images for calibration (100–200 recommended; default 150).",
     )
+    parser.add_argument(
+        "--backbone",
+        choices=("mobilenet_v1", "mobilenet_v2"),
+        default=None,
+        help="Preprocess for representative dataset; default: train_backbone.json beside --model.",
+    )
     args = parser.parse_args()
 
     model_path = Path(args.model)
     if not model_path.is_file():
         raise FileNotFoundError(model_path)
+
+    backbone = args.backbone or read_saved_backbone(model_path)
 
     keras.backend.clear_session()
     model = keras.models.load_model(str(model_path))
@@ -54,6 +62,7 @@ def main() -> None:
             data_root=args.data_root,
             max_samples=args.max_samples,
             batch_size=1,
+            backbone=backbone,
         )
 
     converter = tf.lite.TFLiteConverter.from_keras_model(model)

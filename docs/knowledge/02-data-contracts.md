@@ -8,6 +8,7 @@ Logic khám phá nằm trong [`data_loader.discover_dataset`](../../src/data_loa
 
 - **Chuẩn khuyến nghị:** `data/train/<class_name>/`, `data/val/<class_name>/`, tùy chọn `data/test/<class_name>/` với ảnh `.jpg`, `.jpeg`, `.png`, `.bmp`, `.webp`.
 - **Fallback:** nếu không có `data/train/`, repo **tìm** một root kiểu ImageFolder (thư mục con trực tiếp là các lớp có ảnh), ví dụ layout Kaggle lồng nhau — có cảnh báo log khi suy luận.
+- **Ghi split ra đĩa (tuỳ chọn):** [`materialize_stratified_split.py`](../../src/materialize_stratified_split.py) hoặc bước đầu [`run_full_pipeline.sh`](../../scripts/run_full_pipeline.sh) tạo `data/train/`, `data/val/`, `data/test/` stratified **70/15/15** (seed 42), cùng logic với `discover_dataset` khi chưa có `val/` — giúp tái hiện và kiểm tra thư mục rõ ràng.
 
 Biến môi trường tùy chọn:
 

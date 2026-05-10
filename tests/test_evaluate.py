@@ -19,13 +19,22 @@ import evaluate  # noqa: E402
 
 class TestBenchmarkModel(unittest.TestCase):
     def test_accuracy_all_images_includes_warmup(self):
+        calls = {"i": 0}
+
         def predict_fn(_img: np.ndarray) -> np.ndarray:
+            i = calls["i"]
+            calls["i"] = i + 1
+            if i < 2:
+                return np.array([[0.9, 0.1]], dtype=np.float32)
             return np.array([[0.1, 0.9]], dtype=np.float32)
 
-        batches = [(np.zeros((1, 224, 224, 3), dtype=np.float32), 1)] * 5
+        z = np.zeros((1, 224, 224, 3), dtype=np.float32)
+        batches = [(z, 0), (z, 0)] + [(z, 1), (z, 1), (z, 1)]
         r = evaluate.benchmark_model("M", predict_fn, batches, warmup=3)
         self.assertEqual(r["Model"], "M")
         self.assertAlmostEqual(r["Accuracy"], 1.0)
+        self.assertAlmostEqual(r["F1_macro"], 1.0)
+        self.assertAlmostEqual(r["F1_weighted"], 1.0)
         self.assertFalse(np.isnan(r["Latency_ms"]))
         self.assertFalse(np.isnan(r["RAM_MB"]))
 
@@ -37,6 +46,8 @@ class TestBenchmarkModel(unittest.TestCase):
         r = evaluate.benchmark_model("M", predict_fn, batches, warmup=10)
         self.assertTrue(np.isnan(r["Latency_ms"]))
         self.assertTrue(np.isnan(r["RAM_MB"]))
+        self.assertIn("F1_macro", r)
+        self.assertTrue(np.isnan(r["F1_macro"]))
 
 
 class TestPredictKeras(unittest.TestCase):
@@ -70,6 +81,7 @@ class TestLoadTestBatches(unittest.TestCase):
         mock_gd.assert_called_once()
         _, kwargs = mock_gd.call_args
         self.assertFalse(kwargs.get("include_train", True))
+        self.assertEqual(kwargs.get("backbone"), "mobilenet_v1")
 
 
 if __name__ == "__main__":

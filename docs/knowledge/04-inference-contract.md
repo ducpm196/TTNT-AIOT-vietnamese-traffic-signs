@@ -26,16 +26,17 @@ Tất cả đường dẫn inference trong repo **thống nhất** qua [`evaluat
    - `Latency_ms`: trung bình thời gian một ảnh (ms).
    - `RAM_MB`: trung bình **peak** `tracemalloc.get_traced_memory()[1]`, đơn vị MB — **không** phải RSS toàn process.
    - `Accuracy`: sklearn `accuracy_score` trên toàn bộ batch (gồm cả warmup).
+   - `F1_macro` / `F1_weighted`: sklearn `f1_score` (macro / weighted, `zero_division=0`); nếu chỉ có một lớp xuất hiện trong nhãn và dự đoán thì **NaN**.
 
 Nếu số ảnh ≤ `warmup`, `Latency_ms` và `RAM_MB` có thể là **NaN** (xem `tests/test_evaluate.py`).
 
 ## Cột CSV
 
-`evaluate.py` ghi: `Model`, `Accuracy`, `Latency_ms`, `RAM_MB`, `Model_Size_MB`. Nhãn model: `Base_H5`, `PTQ_TFLite`, `QAT_TFLite`. Thiếu file → skip in stderr.
+`evaluate.py` ghi: `Model`, `Accuracy`, `F1_macro`, `F1_weighted`, `Latency_ms`, `RAM_MB`, `Model_Size_MB`. Nhãn model: `Base_H5`, `PTQ_TFLite`, `QAT_TFLite`. Thiếu file → skip in stderr.
 
 ## Demo Gradio
 
-- Tiền xử lý ảnh: resize 224, `preprocess_input`, batch `(1,224,224,3)` — khớp train/benchmark.
+- Tiền xử lý ảnh: resize 224, `preprocess_for_backbone` (theo `--backbone` hoặc `train_backbone.json` cạnh `--base-h5`), batch `(1,224,224,3)` — khớp train/benchmark.
 - TFLite: `predict_tflite` → softmax trong Python để hiển thị top-3 / confidence.
 - Lazy-load model để giảm RAM khi khởi động.
 

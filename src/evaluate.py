@@ -15,6 +15,7 @@ import sys
 import warnings
 import time
 import tracemalloc
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, List, Tuple
 
@@ -25,16 +26,21 @@ if str(_SRC) not in sys.path:
 import numpy as np
 import pandas as pd
 import tensorflow as tf
-from sklearn.metrics import accuracy_score
+from sklearn.metrics import accuracy_score, f1_score
 from tensorflow import keras
 
-from data_loader import get_datasets
+from data_loader import get_datasets, read_saved_backbone
 
 # (image float32 (1,224,224,3), sparse label int)
 TestBatch = Tuple[np.ndarray, int]
 
 
-def load_test_batches(data_root: str | Path, batch_size: int = 1) -> Tuple[List[TestBatch], dict[str, Any]]:
+def load_test_batches(
+    data_root: str | Path,
+    batch_size: int = 1,
+    *,
+    backbone: str = "mobilenet_v1",
+) -> Tuple[List[TestBatch], dict[str, Any]]:
     """Load test (or val-as-test) via data_loader; images already MobileNet preprocess_input float32."""
     # Skip building train augment pipeline; suppress expected ImageFolder fallback noise in Docker/Kaggle layouts.
     with warnings.catch_warnings():
@@ -44,7 +50,10 @@ def load_test_batches(data_root: str | Path, batch_size: int = 1) -> Tuple[List[
             category=UserWarning,
         )
         _, _, test_ds, meta = get_datasets(
-            data_root=data_root, batch_size=batch_size, include_train=False
+            data_root=data_root,
+            batch_size=batch_size,
+            include_train=False,
+            backbone=backbone,
         )
     batches: List[TestBatch] = []
     for xb, yb in test_ds:
@@ -119,17 +128,19 @@ def benchmark_model(
     predict_fn: Callable[[np.ndarray], np.ndarray],
     batches: List[TestBatch],
     warmup: int = 10,
-) -> dict[str, float]:
+) -> dict[str, float | str]:
     """
     Warm-up: first `warmup` inferences (no latency, no RAM trace).
     Then per image: gc.disable -> tracemalloc.start -> timed infer -> peak -> stop -> collect -> enable.
-    Accuracy over all images.
+    Accuracy and F1 (macro / weighted) over all images.
     """
     n = len(batches)
     if n == 0:
         return {
             "Model": name,
             "Accuracy": float("nan"),
+            "F1_macro": float("nan"),
+            "F1_weighted": float("nan"),
             "Latency_ms": float("nan"),
             "RAM_MB": float("nan"),
         }
@@ -163,6 +174,13 @@ def benchmark_model(
 
     y_true = [b[1] for b in batches]
     acc = float(accuracy_score(y_true, preds))
+    label_union = set(y_true) | set(preds)
+    if len(label_union) < 2:
+        f1_macro = float("nan")
+        f1_weighted = float("nan")
+    else:
+        f1_macro = float(f1_score(y_true, preds, average="macro", zero_division=0))
+        f1_weighted = float(f1_score(y_true, preds, average="weighted", zero_division=0))
     lat_mean = float(np.mean(latencies_ms)) if latencies_ms else float("nan")
     ram_mean_mb = (
         float(np.mean(ram_peak_bytes)) / (1024.0 * 1024.0) if ram_peak_bytes else float("nan")
@@ -171,9 +189,51 @@ def benchmark_model(
     return {
         "Model": name,
         "Accuracy": acc,
+        "F1_macro": f1_macro,
+        "F1_weighted": f1_weighted,
         "Latency_ms": lat_mean,
         "RAM_MB": ram_mean_mb,
     }
+
+
+def write_evaluation_report_md(
+    out_path: Path,
+    *,
+    data_root: str,
+    backbone: str,
+    meta: dict[str, Any],
+    num_benchmark_images: int,
+    warmup: int,
+    df: pd.DataFrame,
+    csv_path: Path,
+) -> None:
+    """Write a short Markdown summary alongside benchmark CSV."""
+    table = df.to_string(index=False)
+    lines = [
+        "# Evaluation report",
+        "",
+        f"- **Generated (UTC):** {datetime.now(timezone.utc).isoformat()}",
+        f"- **DATA_ROOT:** `{data_root}`",
+        f"- **Backbone (preprocess):** `{backbone}`",
+        f"- **num_classes:** {meta.get('num_classes', '?')}",
+        f"- **Benchmark images:** {num_benchmark_images}",
+        f"- **Warmup (per model):** {warmup}",
+        f"- **CSV:** `{csv_path}`",
+        "",
+        "## Metrics",
+        "",
+        "```",
+        table,
+        "```",
+        "",
+        "## Notes",
+        "",
+        "- **F1_macro / F1_weighted** are NaN when labels and predictions together span fewer than two classes.",
+        "- **Latency_ms** and **RAM_MB** are averaged only over images **after** warmup.",
+        "",
+    ]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def main() -> None:
@@ -186,10 +246,25 @@ def main() -> None:
     parser.add_argument("--base-h5", default="artifacts/mobilenet_base.h5")
     parser.add_argument("--ptq", default="artifacts/mobilenet_ptq.tflite")
     parser.add_argument("--qat", default="artifacts/mobilenet_qat.tflite")
+    parser.add_argument(
+        "--backbone",
+        choices=("mobilenet_v1", "mobilenet_v2"),
+        default=None,
+        help="Input preprocess; default: train_backbone.json beside --base-h5, else mobilenet_v1.",
+    )
+    parser.add_argument(
+        "--report-out",
+        default=None,
+        help="Optional path to write Markdown evaluation report (e.g. artifacts/evaluation_report.md).",
+    )
     args = parser.parse_args()
 
+    env_bb = os.environ.get("BACKBONE", "").strip()
+    env_bb = env_bb if env_bb in ("mobilenet_v1", "mobilenet_v2") else None
+    backbone = args.backbone or env_bb or read_saved_backbone(args.base_h5)
+
     try:
-        batches, _meta = load_test_batches(args.data_root, batch_size=1)
+        batches, meta = load_test_batches(args.data_root, batch_size=1, backbone=backbone)
     except Exception as e:
         print(f"Failed to load test data: {e}", file=sys.stderr)
         sys.exit(1)
@@ -251,15 +326,65 @@ def main() -> None:
 
     try:
         df = pd.DataFrame(rows)
-        cols = ["Model", "Accuracy", "Latency_ms", "RAM_MB", "Model_Size_MB"]
+        cols = [
+            "Model",
+            "Accuracy",
+            "F1_macro",
+            "F1_weighted",
+            "Latency_ms",
+            "RAM_MB",
+            "Model_Size_MB",
+        ]
         df = df[cols]
         out_csv = Path(args.csv_out)
         out_csv.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(out_csv, index=False)
+        csv_written = out_csv
+        try:
+            df.to_csv(out_csv, index=False)
+        except PermissionError:
+            alt = out_csv.with_name(f"{out_csv.stem}_host{out_csv.suffix}")
+            df.to_csv(alt, index=False)
+            csv_written = alt
+            print(
+                f"Note: could not write {out_csv} (permission); wrote {alt.resolve()} instead.",
+                file=sys.stderr,
+            )
         print(df.to_string(index=False))
-        print(f"Wrote {out_csv.resolve()}")
+        print(f"Wrote {csv_written.resolve()}")
+        if args.report_out:
+            report_path = Path(args.report_out)
+            report_written = report_path
+            try:
+                write_evaluation_report_md(
+                    report_path,
+                    data_root=str(args.data_root),
+                    backbone=backbone,
+                    meta=meta,
+                    num_benchmark_images=len(batches),
+                    warmup=args.warmup,
+                    df=df,
+                    csv_path=csv_written.resolve(),
+                )
+            except OSError as e:
+                alt_r = report_path.with_name(f"{report_path.stem}_host{report_path.suffix}")
+                write_evaluation_report_md(
+                    alt_r,
+                    data_root=str(args.data_root),
+                    backbone=backbone,
+                    meta=meta,
+                    num_benchmark_images=len(batches),
+                    warmup=args.warmup,
+                    df=df,
+                    csv_path=csv_written.resolve(),
+                )
+                report_written = alt_r
+                print(
+                    f"Note: could not write {report_path} ({e}); wrote {alt_r.resolve()} instead.",
+                    file=sys.stderr,
+                )
+            print(f"Wrote {report_written.resolve()}")
     except Exception as e:
-        print(f"Failed to write CSV: {e}", file=sys.stderr)
+        print(f"Failed to write benchmark outputs (CSV/report): {e}", file=sys.stderr)
         sys.exit(1)
 
 

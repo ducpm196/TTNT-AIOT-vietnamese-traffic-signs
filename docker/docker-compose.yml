@@ -18,6 +18,7 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       # Writable artifacts on host mount; data_loader writes classes.json here
       ARTIFACTS_DIR: artifacts
+      BACKBONE: ${BACKBONE:-}
     command:
       - python
       - src/evaluate.py
@@ -25,6 +26,8 @@ services:
       - data
       - --csv-out
       - artifacts/benchmark_results.csv
+      - --report-out
+      - artifacts/evaluation_report.md
 
   demo_app:
     build:
@@ -43,6 +46,7 @@ services:
       TF_CPP_MIN_LOG_LEVEL: "2"
       PYTHONDONTWRITEBYTECODE: "1"
       ARTIFACTS_DIR: artifacts
+      BACKBONE: ${BACKBONE:-}
     command:
       - python
       - src/app_demo.py

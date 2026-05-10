@@ -15,7 +15,7 @@ import tensorflow as tf
 import tensorflow_model_optimization as tfmot
 from tensorflow import keras
 
-from data_loader import get_datasets, representative_dataset_from_val
+from data_loader import ensure_validation_nonempty, get_datasets, read_saved_backbone, representative_dataset_from_val
 from model import flatten_trained_classifier_for_qat
 
 
@@ -44,11 +44,30 @@ def main() -> None:
         default=150,
         help="Representative calibration samples from val for TFLite (100–200 recommended).",
     )
+    parser.add_argument(
+        "--backbone",
+        choices=("mobilenet_v1", "mobilenet_v2"),
+        default=None,
+        help="Preprocess backbone; default: read train_backbone.json beside --model, else mobilenet_v1.",
+    )
+    parser.add_argument(
+        "--no-balance-train",
+        action="store_true",
+        help="Disable train-path oversampling (match train.py if you used --no-balance-train).",
+    )
+    parser.add_argument(
+        "--balance-max-ratio",
+        type=float,
+        default=None,
+        help="Oversampling ratio for QAT train list (default: env or 3.0).",
+    )
     args = parser.parse_args()
 
     model_path = Path(args.model)
     if not model_path.is_file():
         raise FileNotFoundError(model_path)
+
+    backbone = args.backbone or read_saved_backbone(model_path)
 
     keras.backend.clear_session()
     base = keras.models.load_model(str(model_path))
@@ -61,7 +80,18 @@ def main() -> None:
         metrics=["accuracy"],
     )
 
-    train_ds, val_ds, _, meta = get_datasets(data_root=args.data_root, batch_size=args.batch_size)
+    train_ds, val_ds, _, meta = get_datasets(
+        data_root=args.data_root,
+        batch_size=args.batch_size,
+        balance_train=not args.no_balance_train,
+        balance_max_ratio=args.balance_max_ratio,
+        backbone=backbone,
+    )
+    try:
+        ensure_validation_nonempty(meta)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
     num_classes = int(meta["num_classes"])
 
     def one_hot(x, y):
@@ -99,6 +129,7 @@ def main() -> None:
             data_root=args.data_root,
             max_samples=args.max_samples,
             batch_size=1,
+            backbone=backbone,
         )
 
     converter = tf.lite.TFLiteConverter.from_keras_model(stripped)

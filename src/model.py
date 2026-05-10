@@ -6,13 +6,28 @@ import tensorflow as tf
 from tensorflow import keras
 
 
-def build_model(num_classes: int, backbone_trainable: bool = False) -> keras.Model:
+def build_model(
+    num_classes: int,
+    backbone_trainable: bool = False,
+    backbone: str = "mobilenet_v1",
+) -> keras.Model:
     inputs = keras.Input(shape=(224, 224, 3), name="image")
-    base = keras.applications.MobileNet(
-        include_top=False,
-        input_shape=(224, 224, 3),
-        weights="imagenet",
-    )
+    if backbone == "mobilenet_v1":
+        base = keras.applications.MobileNet(
+            include_top=False,
+            input_shape=(224, 224, 3),
+            weights="imagenet",
+        )
+    elif backbone == "mobilenet_v2":
+        base = keras.applications.MobileNetV2(
+            include_top=False,
+            input_shape=(224, 224, 3),
+            weights="imagenet",
+        )
+    else:
+        raise ValueError(
+            f"Unknown backbone {backbone!r}; use 'mobilenet_v1' or 'mobilenet_v2'."
+        )
     base.trainable = backbone_trainable
     x = base(inputs)
     x = keras.layers.GlobalAveragePooling2D(name="gap")(x)

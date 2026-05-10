@@ -70,19 +70,23 @@ vietnamese-traffic-signs/
   data/classes.txt      # Mã biển (một dòng một mã; dùng cho map nhãn Phase 7)
   data/classes_vie.txt  # Tên tiếng Việt (cùng thứ tự dòng với classes.txt)
   data/classes_en.txt   # Tên tiếng Anh (cùng thứ tự dòng với classes.txt)
-  artifacts/            # mobilenet_base.h5, .tflite, benchmark_results.csv, classes.json, *.png
+  artifacts/            # mobilenet_base.h5, .tflite, benchmark_results.csv, evaluation_report.md, classes.json, train_backbone.json, *.png
   logs/                 # TensorBoard (tuỳ chọn)
   src/
-    data_loader.py      # Đọc data, tf.data, preprocess MobileNet
+    data_loader.py      # Đọc data, tf.data, preprocess MobileNet v1/v2
     model.py            # Kiến trúc MobileNet + đầu phân loại
-    train.py            # Huấn luyện baseline → .h5
+    train.py            # Huấn luyện baseline → .h5 + train_backbone.json
+    materialize_stratified_split.py  # Tuỳ chọn: ghi data/train|val|test 70/15/15 ra đĩa
     quantize_ptq.py      # PTQ → mobilenet_ptq.tflite
     quantize_qat.py      # QAT → mobilenet_qat.tflite
-    evaluate.py          # Benchmark → benchmark_results.csv
+    evaluate.py          # Benchmark → benchmark_results.csv (+ Markdown tuỳ chọn)
     sign_labels.py       # Map mã lớp → (VN, EN) từ data/classes*.txt
     app_demo.py          # Gradio Phase 7 — inference + so sánh
   notebooks/
-    visualization.ipynb  # Đọc CSV, vẽ biểu đồ, xuất PNG
+    visualization.ipynb  # Đọc CSV, vẽ biểu đồ, xuất PNG (acc, F1, mem, tradeoff)
+  scripts/
+    run_full_pipeline.sh   # Tuỳ chọn: GPU env + materialize + train→PTQ→QAT→evaluate
+    tf_gpu_env.sh          # export LD_LIBRARY_PATH cho TF GPU trên WSL2
   docker/
     Dockerfile.benchmark
     docker-compose.yml
@@ -112,7 +116,8 @@ flowchart LR
     t1[mobilenet_ptq.tflite]
     t2[mobilenet_qat.tflite]
     csv[benchmark_results.csv]
-    png[acc mem tradeoff PNG]
+    md[evaluation_report.md]
+    png[acc f1 mem tradeoff PNG]
     demo[Gradio app_demo]
   end
   imgs --> dl
@@ -127,6 +132,7 @@ flowchart LR
   t1 --> ev
   t2 --> ev
   ev --> csv
+  ev --> md
   csv --> png
   csv --> demo
   h5 --> demo
@@ -164,7 +170,7 @@ pip install -r requirements.txt
 
 **Kết quả mong đợi:** `python -c "import tensorflow as tf; print(tf.__version__)"` in `2.15.0`.
 
-**Lỗi thường gặp:** Không có GPU vẫn train được (chậm); cần `tensorflow` CPU wheel đủ lớn — kiểm tra dung lượng ổ đĩa.
+**Lỗi thường gặp:** Không có GPU vẫn train được (chậm). Trên **WSL2 + NVIDIA**: cài `requirements.txt` (gồm wheel `nvidia-*-cu12`) và **`source scripts/tf_gpu_env.sh`** trước khi chạy Python — xem [README](../README.md). Kiểm tra dung lượng ổ đĩa cho venv.
 
 #### Bước 2.2.2 — Hiểu `.cursorignore` (không chặn chạy code)
 
@@ -224,7 +230,7 @@ Mở trình duyệt host: `http://localhost:7860`. Dừng: `Ctrl+C` hoặc `dock
 |---------|---------|
 | `discover_dataset` | Tìm `train/`, `val/`, `test/`; nếu không có `train/` thì **duyệt cây** tìm thư mục kiểu ImageFolder (thư mục con là tên lớp, trong đó là ảnh). |
 | `_split_train_val_test_stratified` | Khi chỉ có một pool ảnh: chia **70% / 15% / 15%** có stratify nếu đủ mẫu/lớp. |
-| `get_datasets` | Trả `train_ds`, `val_ds`, `test_ds` + `meta` (`num_classes`, `class_names`). Tham số **`include_train=False`** dùng cho đường chỉ cần val/test (benchmark, representative) để **không** dựng pipeline augment train. |
+| `get_datasets` | Trả `train_ds`, `val_ds`, `test_ds` + `meta` (`num_classes`, `class_names`). Tham số **`include_train=False`** dùng cho đường chỉ cần val/test (benchmark, representative) để **không** dựng pipeline augment train. Khi `include_train=True`, có thể **balance** tập train (oversampling lớp thiểu, tắt bằng env / CLI — xem `train.py`). |
 | `representative_dataset_from_val` | Lặp `val_ds`, `yield [x]` với `x` shape `(1,224,224,3)` float đã preprocess — phục vụ PTQ/QAT. |
 
 **Preprocess:** `tensorflow.keras.applications.mobilenet.preprocess_input` — **bắt buộc nhất quán** với MobileNet.
@@ -247,6 +253,7 @@ data/test/<class_name>/*.jpg   # tuỳ chọn
 
 - [ ] Chạy thử import: `python -c "import sys; sys.path.insert(0,'src'); import data_loader"` không lỗi.
 - [ ] Mở `artifacts/classes.json` sau lần gọi `get_datasets` — có danh sách lớp.
+- [ ] (Tuỳ chọn) Đã chạy `materialize_stratified_split.py` hoặc pipeline nếu muốn thư mục `data/train|val|test` rõ ràng trên đĩa.
 
 ---
 
@@ -258,7 +265,7 @@ Huấn luyện phân loại softmax, lưu **`artifacts/mobilenet_base.h5`** (che
 
 ### 4.2. Kiến trúc — [`src/model.py`](../src/model.py)
 
-- `build_model`: `MobileNet(include_top=False)` → `GlobalAveragePooling2D` → `Dense(num_classes, softmax)`.
+- `build_model`: `MobileNet` hoặc `MobileNetV2` (`include_top=False`, `--backbone`) → `GlobalAveragePooling2D` → `Dense(num_classes, softmax)`.
 - `flatten_trained_classifier_for_qat`: dùng ở Phase 4 để **phẳng hóa** backbone lồng nhau — `quantize_model` không bọc được `nested Model` thuần.
 
 ### 4.3. Huấn luyện — [`src/train.py`](../src/train.py)
@@ -267,11 +274,12 @@ Huấn luyện phân loại softmax, lưu **`artifacts/mobilenet_base.h5`** (che
 
 1. `_enable_gpu_memory_growth()` — nếu có GPU, không xin hết VRAM một lần.
 2. `_ensure_dirs()` — tạo `artifacts/`, `logs/`.
-3. `get_datasets` — lấy `train_ds`, `val_ds` (test có thể rỗng lúc này không quan trọng cho train).
-4. `map(one_hot)` — vì `Dense(..., softmax)` + `CategoricalCrossentropy(from_logits=False)` cần nhãn **one-hot**.
-5. `build_model` — MobileNet đóng băng mặc định (train nhanh); bật `--backbone-trainable` khi bạn **cố ý** fine-tune sâu.
-6. `callbacks` — **ModelCheckpoint** lưu epoch tốt nhất theo `val_accuracy`; **EarlyStopping** dừng sớm nếu không cải thiện; **TensorBoard** ghi log.
-7. `model.fit` — huấn luyện; file `mobilenet_base.h5` là checkpoint tốt nhất (hoặc fallback `model.save` nếu chưa từng cải thiện — xem comment cuối `train.py`).
+3. `get_datasets` — lấy `train_ds`, `val_ds`, `test_ds` + `meta`.
+4. `ensure_validation_nonempty(meta)` — thoát nếu val rỗng.
+5. `map(one_hot)` — vì `Dense(..., softmax)` + `CategoricalCrossentropy(from_logits=False)` cần nhãn **one-hot**.
+6. `build_model` — backbone `mobilenet_v1` (mặc định) hoặc `mobilenet_v2`; đóng băng mặc định; bật `--backbone-trainable` khi **cố ý** fine-tune sâu.
+7. `callbacks` — **ModelCheckpoint** lưu epoch tốt nhất theo `val_accuracy`; **EarlyStopping**; **TensorBoard** ghi log.
+8. `model.fit` — huấn luyện; **reload** checkpoint tốt nhất từ H5; ghi **`train_backbone.json`** (backbone đã dùng).
 
 **Tại sao dùng softmax + categorical CE:** Đầu ra là xác suất lớp; nhãn one-hot khớp công thức loss chuẩn trong tài liệu Keras.
 
@@ -283,7 +291,9 @@ python src/train.py --data-root data --epochs 50 --batch-size 32 --lr 1e-4
 
 **Tham số hữu ích:**
 
-- `--backbone-trainable`: mở khóa MobileNet (cần nhiều VRAM, lâu hơn).
+- `--backbone mobilenet_v1|mobilenet_v2` (hoặc env `BACKBONE`).
+- `--no-balance-train`, `--balance-max-ratio`: điều chỉnh oversampling lớp thiểu.
+- `--backbone-trainable`: mở khóa backbone (cần nhiều VRAM, lâu hơn).
 
 **Tại sao `memory_growth`:** Tránh TF chiếm hết VRAM ngay từ đầu trên GPU consumer.
 
@@ -364,7 +374,7 @@ So sánh **Base H5**, **PTQ TFLite**, **QAT TFLite** trên cùng tập **test** 
 | `predict_tflite` | Quantize đầu vào float→int8 (round+clip), **invoke**, dequantize đầu ra → **logits** float (softmax do caller hoặc argmax trực tiếp). |
 | Warmup | `min(10, n)` ảnh đầu: **chỉ infer**, không đo latency/RAM. |
 | Đo sau warmup | Mỗi ảnh: `gc.disable` → `tracemalloc.start` → `perf_counter` → infer → peak `get_traced_memory()[1]` → dừng trace → `gc.collect` → `gc.enable`. |
-| CSV | Cột: `Model`, `Accuracy`, `Latency_ms`, `RAM_MB`, `Model_Size_MB`. |
+| CSV | Cột: `Model`, `Accuracy`, `F1_macro`, `F1_weighted`, `Latency_ms`, `RAM_MB`, `Model_Size_MB`. Tuỳ chọn `--report-out` → Markdown tóm tắt. |
 
 **Ghi chú quan trọng (đối chiếu tài liệu cũ / plan gốc):** Một số bản plan từng ghi **psutil** cho RAM. **Code hiện tại** dùng **`tracemalloc` peak (Python allocator)** trung bình sau warmup — **không** dùng RSS process. Khi viết báo cáo giảng viên, hãy **mô tả đúng metric** này để tránh hiểu nhầm “RAM vật lý máy”.
 
@@ -373,7 +383,8 @@ So sánh **Base H5**, **PTQ TFLite**, **QAT TFLite** trên cùng tập **test** 
 **Host:**
 
 ```bash
-python src/evaluate.py --data-root data --csv-out artifacts/benchmark_results.csv --warmup 10
+python src/evaluate.py --data-root data --csv-out artifacts/benchmark_results.csv --warmup 10 \
+  --report-out artifacts/evaluation_report.md
 ```
 
 **Docker (đã cấu hình sẵn trong compose):**
@@ -390,6 +401,7 @@ docker compose -f docker/docker-compose.yml run --rm benchmark
 ### 6.5. Checklist Phase 5
 
 - [ ] `artifacts/benchmark_results.csv` tồn tại và có 3 dòng model (nếu đủ file).
+- [ ] (Tuỳ chọn) `artifacts/evaluation_report.md` nếu đã chạy `evaluate.py` với `--report-out`.
 
 ---
 
@@ -397,17 +409,19 @@ docker compose -f docker/docker-compose.yml run --rm benchmark
 
 ### 7.1. Mục tiêu
 
-Đọc CSV, vẽ **3 biểu đồ** theo [`notebooks/visualization.ipynb`](../notebooks/visualization.ipynb), lưu:
+Đọc CSV, vẽ **bốn biểu đồ** theo [`notebooks/visualization.ipynb`](../notebooks/visualization.ipynb), lưu:
 
 - `artifacts/acc_chart.png` — accuracy, trục Y **0.8–1.0**, nhãn trên cột.
+- `artifacts/f1_chart.png` — **F1 macro** vs **F1 weighted** (grouped bar, cùng thang 0.8–1.0).
 - `artifacts/mem_chart.png` — grouped **Model size** vs **Peak RAM** (từ cột `Model_Size_MB` và `RAM_MB`).
 - `artifacts/tradeoff_chart.png` — scatter latency (log X) vs accuracy, chú thích **QAT_TFLite**.
 
-### 7.2. Ba biểu đồ làm gì? (đọc trước khi mở notebook)
+### 7.2. Bốn biểu đồ làm gì? (đọc trước khi mở notebook)
 
 1. **acc_chart.png** — Cột accuracy theo model; trục Y **giới hạn 0.8–1.0** để “phóng đại” vùng sai khác giữa PTQ và QAT; mỗi cột có **nhãn phần trăm** trên đỉnh.
-2. **mem_chart.png** — **Grouped bar**: cạnh nhau **kích thước file mô hình (MB)** và **Peak RAM (MB)** từ benchmark (`Model_Size_MB` vs `RAM_MB`). Giúp thấy TFLite nhỏ hơn H5 rất nhiều; RAM ở đây là **peak tracemalloc** (xem Phase 6 / Phụ lục D).
-3. **tradeoff_chart.png** — Trục X **latency (ms) log**, trục Y accuracy; ba điểm khác màu/marker; có **annotate** “Optimal cho Edge Device” tại QAT nếu điểm đó nhanh và chính xác (điển hình của đồ án).
+2. **f1_chart.png** — So sánh **F1_macro** và **F1_weighted** theo từng model (cùng CSV benchmark).
+3. **mem_chart.png** — **Grouped bar**: cạnh nhau **kích thước file mô hình (MB)** và **Peak RAM (MB)** từ benchmark (`Model_Size_MB` vs `RAM_MB`). Giúp thấy TFLite nhỏ hơn H5 rất nhiều; RAM ở đây là **peak tracemalloc** (xem Phase 5 / Phụ lục D).
+4. **tradeoff_chart.png** — Trục X **latency (ms) log**, trục Y accuracy; ba điểm khác màu/marker; có **annotate** “Optimal cho Edge Device” tại QAT nếu điểm đó nhanh và chính xác (điển hình của đồ án).
 
 ### 7.3. Cách chạy
 
@@ -416,13 +430,19 @@ cd notebooks
 jupyter notebook visualization.ipynb
 ```
 
+Hoặc từ **thư mục gốc repo** (không cần `cd notebooks`):
+
+```bash
+MPLBACKEND=Agg jupyter nbconvert --execute notebooks/visualization.ipynb --inplace
+```
+
 Chạy **Run All** (kernel Python có `pandas`, `seaborn`, `matplotlib` — đã có trong `requirements.txt` host).
 
-**Tại sao phải `cd notebooks`:** Notebook dùng `Path("..").resolve()` để tìm `artifacts/benchmark_results.csv` ở **thư mục cha** của `notebooks/`, tức root repo. Nếu bạn mở Jupyter từ root và đổi working directory, cần sửa biến `ROOT` trong cell cho khớp.
+**CWD:** Notebook dùng `_find_repo_root()` — tìm thư mục có `artifacts/benchmark_results.csv` trong **cwd** hoặc **thư mục cha** — hợp lệ khi mở từ **root repo** hoặc **`notebooks/`** (không còn phụ thuộc cứng `Path("..")` một cách mơ hồ).
 
 ### 7.4. Checklist Phase 6
 
-- [ ] Ba file PNG xuất hiện trong `artifacts/`.
+- [ ] Bốn file PNG (`acc`, `f1`, `mem`, `tradeoff`) xuất hiện trong `artifacts/`.
 
 ---
 
@@ -502,11 +522,13 @@ python -m unittest tests.test_sign_labels -v
 | Train | `python src/train.py --data-root data` |
 | PTQ | `python src/quantize_ptq.py --data-root data` |
 | QAT | `python src/quantize_qat.py --data-root data` |
-| Benchmark | `python src/evaluate.py --data-root data` |
+| Benchmark | `python src/evaluate.py --data-root data --report-out artifacts/evaluation_report.md` |
+| Pipeline đầy đủ (host) | `./scripts/run_full_pipeline.sh` |
+| Ghi split 70/15/15 ra đĩa | `python src/materialize_stratified_split.py --data-root data` |
 | Benchmark Docker | `docker compose -f docker/docker-compose.yml run --rm benchmark` |
 | Demo web (host) | `python src/app_demo.py --host 0.0.0.0 --port 7860` |
 | Demo web Docker | `docker compose -f docker/docker-compose.yml up demo_app` |
-| Notebook | `cd notebooks && jupyter notebook visualization.ipynb` |
+| Notebook | `cd notebooks && jupyter notebook visualization.ipynb` hoặc `jupyter nbconvert --execute notebooks/visualization.ipynb --inplace` (từ root) |
 | Unit test (benchmark + nhãn) | `python -m unittest tests.test_evaluate tests.test_sign_labels -v` |
 
 ---
@@ -517,6 +539,10 @@ python -m unittest tests.test_sign_labels -v
 |------|---------|
 | `DATA_ROOT` | Gốc dataset (mặc định `data`). |
 | `ARTIFACTS_DIR` | Nơi ghi `classes.json` từ `get_datasets` (Docker compose đặt `artifacts`). |
+| `BACKBONE` | `mobilenet_v1` hoặc `mobilenet_v2` (train / một số CLI). |
+| `BALANCE_TRAIN` | `0`/`false`/`no`/`off` để tắt oversampling lớp thiểu trên train. |
+| `BALANCE_MAX_RATIO` | Hệ số nhân tối đa mỗi lớp (mặc định `3.0`). |
+| `MATERIALIZE` / `FORCE_MATERIALIZE` / `MATERIALIZE_COPY` | Điều khiển bước ghi `train/val/test` trong `run_full_pipeline.sh` — xem [README](../README.md). |
 
 ---
 

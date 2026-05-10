@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -14,7 +15,7 @@ if str(_SRC) not in sys.path:
 import tensorflow as tf
 from tensorflow import keras
 
-from data_loader import get_datasets
+from data_loader import ensure_validation_nonempty, get_datasets
 from model import build_model
 
 
@@ -43,12 +44,40 @@ def main() -> None:
         action="store_true",
         help="Unfreeze MobileNet (slower, more VRAM).",
     )
+    parser.add_argument(
+        "--backbone",
+        choices=("mobilenet_v1", "mobilenet_v2"),
+        default=os.environ.get("BACKBONE", "mobilenet_v1"),
+        help="ImageNet backbone (must match preprocess in data_loader / evaluate).",
+    )
+    parser.add_argument(
+        "--no-balance-train",
+        action="store_true",
+        help="Disable minority oversampling on the training path list.",
+    )
+    parser.add_argument(
+        "--balance-max-ratio",
+        type=float,
+        default=None,
+        help="Oversampling cap per class (default: env BALANCE_MAX_RATIO or 3.0).",
+    )
     args = parser.parse_args()
 
     _enable_gpu_memory_growth()
     _ensure_dirs()
 
-    train_ds, val_ds, _, meta = get_datasets(data_root=args.data_root, batch_size=args.batch_size)
+    train_ds, val_ds, _, meta = get_datasets(
+        data_root=args.data_root,
+        batch_size=args.batch_size,
+        balance_train=not args.no_balance_train,
+        balance_max_ratio=args.balance_max_ratio,
+        backbone=args.backbone,
+    )
+    try:
+        ensure_validation_nonempty(meta)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
     num_classes = int(meta["num_classes"])
 
     def one_hot(x, y):
@@ -58,7 +87,11 @@ def main() -> None:
     train_ds = train_ds.map(one_hot, num_parallel_calls=tf.data.AUTOTUNE)
     val_ds = val_ds.map(one_hot, num_parallel_calls=tf.data.AUTOTUNE)
 
-    model = build_model(num_classes=num_classes, backbone_trainable=args.backbone_trainable)
+    model = build_model(
+        num_classes=num_classes,
+        backbone_trainable=args.backbone_trainable,
+        backbone=args.backbone,
+    )
     model.compile(
         optimizer=keras.optimizers.Adam(learning_rate=args.lr),
         loss=keras.losses.CategoricalCrossentropy(from_logits=False),
@@ -91,13 +124,21 @@ def main() -> None:
         verbose=1,
     )
 
-    # Persist best checkpoint path already saved by ModelCheckpoint when improved.
-    # If EarlyStopping ends before improvement, last epoch weights may not be best — load best file if exists.
+    # ModelCheckpoint writes full model H5 on val_accuracy improvement; reload so RAM matches best epoch.
     if ckpt_path.is_file():
-        print(f"Best model checkpoint: {ckpt_path.resolve()}")
+        print(f"Loading best checkpoint from {ckpt_path.resolve()}")
+        model = keras.models.load_model(str(ckpt_path))
     else:
         model.save(ckpt_path)
         print(f"Saved model to {ckpt_path.resolve()}")
+
+    backbone_manifest = ckpt_path.parent / "train_backbone.json"
+    backbone_manifest.parent.mkdir(parents=True, exist_ok=True)
+    backbone_manifest.write_text(
+        json.dumps({"backbone": args.backbone}, indent=2),
+        encoding="utf-8",
+    )
+    print(f"Wrote {backbone_manifest.resolve()}")
 
 
 if __name__ == "__main__":

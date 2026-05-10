@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import gradio as gr
 import numpy as np
@@ -19,13 +20,13 @@ import pandas as pd
 import tensorflow as tf
 from PIL import Image
 from tensorflow import keras
-from tensorflow.keras.applications.mobilenet import preprocess_input
 
 _SRC = Path(__file__).resolve().parent
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 import evaluate  # noqa: E402
+from data_loader import preprocess_for_backbone, read_saved_backbone  # noqa: E402
 from sign_labels import format_prediction_label, load_trilingual_sign_map, resolve_names  # noqa: E402
 
 BackendKind = Literal["tflite", "keras"]
@@ -46,8 +47,11 @@ def load_class_names(path: Path) -> list[str]:
     return [str(x) for x in names]
 
 
-def preprocess_batch(image: np.ndarray | Image.Image | None) -> np.ndarray | None:
-    """RGB uint8 HWC -> (1,224,224,3) float32 MobileNet preprocess."""
+def preprocess_batch(
+    image: np.ndarray | Image.Image | None,
+    preprocess_fn: Callable[[np.ndarray], np.ndarray],
+) -> np.ndarray | None:
+    """RGB uint8 HWC -> (1,224,224,3) float32 after backbone-specific ImageNet preprocess."""
     if image is None:
         return None
     if isinstance(image, Image.Image):
@@ -60,8 +64,8 @@ def preprocess_batch(image: np.ndarray | Image.Image | None) -> np.ndarray | Non
             arr = arr[..., :3]
     resized = tf.image.resize(arr, [224, 224])
     x = tf.cast(resized, tf.float32)
-    x = preprocess_input(x)
-    return np.expand_dims(x.numpy(), axis=0).astype(np.float32)
+    x = preprocess_fn(x.numpy())
+    return np.expand_dims(x.astype(np.float32), axis=0)
 
 
 class ModelHub:
@@ -148,6 +152,49 @@ def _resolve_path(root: Path, p: str) -> Path:
     return Path(p).resolve() if Path(p).is_absolute() else (root / p).resolve()
 
 
+def _keras_output_classes(model: keras.Model) -> int:
+    sh = model.output.shape
+    last = sh[-1]
+    if last is None:
+        return 0
+    return int(last)
+
+
+def _tflite_output_classes(out_details: list[dict[str, Any]]) -> int:
+    """Infer num_classes from TFLite output tensor shape (handles ndarray/list/tuple)."""
+    shape = out_details[0].get("shape")
+    if shape is None:
+        return 0
+    # TFLite may expose shape as np.ndarray — never use `shape or []` (ambiguous truth value).
+    flat = np.asarray(shape, dtype=np.int64).ravel()
+    dims = [int(x) for x in flat.tolist() if int(x) > 0]
+    return int(dims[-1]) if dims else 0
+
+
+def ensure_models_match_class_list(
+    class_names: list[str],
+    models: list[tuple[str, Path, BackendKind]],
+    hub: ModelHub,
+) -> None:
+    """Fail-fast if any loaded model output size mismatches classes.json."""
+    n_names = len(class_names)
+    for label, path, kind in models:
+        if kind == "keras":
+            m = hub.get_keras(path)
+            n_out = _keras_output_classes(m)
+        else:
+            _itp, _in_d, out_d = hub.get_tflite(path)
+            n_out = _tflite_output_classes(out_d)
+        if n_out != n_names:
+            print(
+                f"app_demo: model '{label}' ({path}) has output dim {n_out} but "
+                f"class_indices has {n_names} entries — regenerate classes.json after training "
+                f"or point --classes to the matching artifacts/classes.json.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+
 class DemoApp:
     def __init__(
         self,
@@ -155,18 +202,20 @@ class DemoApp:
         sign_map: dict[str, tuple[str, str]],
         hub: ModelHub,
         models: list[tuple[str, Path, BackendKind]],
+        preprocess_fn: Callable[[np.ndarray], np.ndarray],
     ) -> None:
         self.class_names = class_names
         self.sign_map = sign_map
         self.hub = hub
         self.models = models  # ordered display name, path, kind
         self._model_key = {m[0]: (m[1], m[2]) for m in models}
+        self._preprocess_fn = preprocess_fn
 
     def choices(self) -> list[str]:
         return [m[0] for m in self.models]
 
     def predict_one(self, model_label: str, image: np.ndarray | Image.Image | None) -> tuple[dict[str, float], str]:
-        x = preprocess_batch(image)
+        x = preprocess_batch(image, self._preprocess_fn)
         if x is None:
             return {}, "_Chưa có ảnh._"
         path_kind = self._model_key.get(model_label)
@@ -183,7 +232,7 @@ class DemoApp:
         return top, note
 
     def compare_all(self, image: np.ndarray | Image.Image | None) -> pd.DataFrame:
-        x = preprocess_batch(image)
+        x = preprocess_batch(image, self._preprocess_fn)
         if x is None:
             return pd.DataFrame(columns=["Model", "Top1", "Confidence", "Latency_ms"])
         rows: list[dict[str, Any]] = []
@@ -213,7 +262,11 @@ class DemoApp:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Gradio demo: traffic signs (H5 / PTQ / QAT TFLite).")
-    parser.add_argument("--classes", default="artifacts/classes.json")
+    parser.add_argument(
+        "--classes",
+        default=None,
+        help="class_indices JSON (default: $ARTIFACTS_DIR/classes.json, usually artifacts/classes.json).",
+    )
     parser.add_argument("--base-h5", default="artifacts/mobilenet_base.h5")
     parser.add_argument("--ptq", default="artifacts/mobilenet_ptq.tflite")
     parser.add_argument("--qat", default="artifacts/mobilenet_qat.tflite")
@@ -223,10 +276,19 @@ def main() -> None:
     parser.add_argument("--en-txt", default="data/classes_en.txt")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument(
+        "--backbone",
+        choices=("mobilenet_v1", "mobilenet_v2"),
+        default=None,
+        help="Input preprocess; default: train_backbone.json beside --base-h5.",
+    )
     args = parser.parse_args()
 
     root = Path.cwd()
-    classes_path = _resolve_path(root, args.classes)
+    art_dir = Path(os.environ.get("ARTIFACTS_DIR", "artifacts"))
+    classes_default = str(art_dir / "classes.json")
+    classes_rel = args.classes if args.classes is not None else classes_default
+    classes_path = _resolve_path(root, classes_rel)
     codes_p = _resolve_path(root, args.codes_txt)
     vie_p = _resolve_path(root, args.vie_txt)
     en_p = _resolve_path(root, args.en_txt)
@@ -239,6 +301,12 @@ def main() -> None:
         if not p.is_file():
             print(f"Missing {name} file: {p}", file=sys.stderr)
             sys.exit(1)
+
+    base_h5_p = _resolve_path(root, args.base_h5)
+    env_bb = os.environ.get("BACKBONE", "").strip()
+    env_bb = env_bb if env_bb in ("mobilenet_v1", "mobilenet_v2") else None
+    backbone = args.backbone or env_bb or read_saved_backbone(base_h5_p)
+    preprocess_fn = preprocess_for_backbone(backbone)
 
     class_names = load_class_names(classes_path)
     try:
@@ -258,7 +326,8 @@ def main() -> None:
         sys.exit(1)
 
     hub = ModelHub()
-    demo_logic = DemoApp(class_names, sign_map, hub, models)
+    ensure_models_match_class_list(class_names, models, hub)
+    demo_logic = DemoApp(class_names, sign_map, hub, models, preprocess_fn)
     bench_df, bench_hint = load_benchmark_table(bench_p)
 
     title = "Demo AIoT: Phân loại Biển Báo Giao Thông (H5 / PTQ / QAT INT8)"

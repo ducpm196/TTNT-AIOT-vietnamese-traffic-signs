@@ -6,6 +6,7 @@ import json
 import os
 import warnings
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Iterator, List, Optional, Tuple
 
@@ -13,9 +14,54 @@ import albumentations as A
 import numpy as np
 import tensorflow as tf
 from sklearn.model_selection import train_test_split
-from tensorflow.keras.applications.mobilenet import preprocess_input
+from tensorflow.keras.applications.mobilenet import preprocess_input as _preprocess_mobilenet_v1
+from tensorflow.keras.applications.mobilenet_v2 import preprocess_input as _preprocess_mobilenet_v2
 
 IMG_SIZE = (224, 224)
+
+DEFAULT_BALANCE_MAX_RATIO = 3.0
+
+
+def preprocess_for_backbone(backbone: str) -> Callable[[np.ndarray], np.ndarray]:
+    """ImageNet preprocess for MobileNet v1 / v2 (same scaling; use matching module per backbone)."""
+    if backbone == "mobilenet_v1":
+        return _preprocess_mobilenet_v1
+    if backbone == "mobilenet_v2":
+        return _preprocess_mobilenet_v2
+    raise ValueError(f"Unknown backbone for preprocess: {backbone!r} (expected mobilenet_v1 | mobilenet_v2)")
+
+
+def _env_balance_train_enabled() -> bool:
+    v = os.environ.get("BALANCE_TRAIN", "").strip().lower()
+    if v in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def _env_balance_max_ratio() -> float:
+    raw = os.environ.get("BALANCE_MAX_RATIO", "").strip()
+    if raw:
+        return float(raw)
+    return DEFAULT_BALANCE_MAX_RATIO
+
+
+def read_saved_backbone(h5_path: str | Path, default: str = "mobilenet_v1") -> str:
+    """
+    Read backbone id written by train.py (train_backbone.json next to artifacts dir of the model).
+    Falls back to default if missing or invalid.
+    """
+    parent = Path(h5_path).resolve().parent
+    manifest = parent / "train_backbone.json"
+    if not manifest.is_file():
+        return default
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        b = str(data.get("backbone", default)).strip()
+        if b in ("mobilenet_v1", "mobilenet_v2"):
+            return b
+    except (json.JSONDecodeError, OSError, TypeError):
+        pass
+    return default
 
 
 def _write_classes_json(class_names: List[str], out_path: str | Path) -> None:
@@ -108,6 +154,59 @@ def _collect_paths_labels(class_root: Path) -> Tuple[List[str], List[int], List[
     if not paths:
         raise FileNotFoundError(f"No images found under {class_root}")
     return paths, labels, class_names
+
+
+def _balance_train_data(
+    paths: List[str],
+    labels: List[int],
+    max_ratio: float = DEFAULT_BALANCE_MAX_RATIO,
+) -> Tuple[List[str], List[int]]:
+    """
+    Lightweight imbalance mitigation via minority oversampling (random path duplication).
+
+    For each class c with count n_c, target size is min(floor(n_c * max_ratio), n_max) where
+    n_max is the largest class count. Majority class is unchanged (target equals n_max).
+    Classes are expanded by randomly sampling existing paths until the target is reached,
+    then the full list is shuffled (seed 42).
+    """
+    from collections import Counter
+    import random
+
+    rng = random.Random(42)
+
+    counts = Counter(labels)
+    max_count = max(counts.values())
+
+    target_count = {
+        cls: min(int(count * max_ratio), max_count)
+        for cls, count in counts.items()
+    }
+
+    by_class: dict[int, list[str]] = {}
+
+    for p, y in zip(paths, labels):
+        by_class.setdefault(y, []).append(p)
+
+    new_paths = []
+    new_labels = []
+
+    for cls, cls_paths in by_class.items():
+        target = target_count[cls]
+
+        expanded = list(cls_paths)
+
+        while len(expanded) < target:
+            expanded.append(rng.choice(cls_paths))
+
+        new_paths.extend(expanded)
+        new_labels.extend([cls] * len(expanded))
+
+    combined = list(zip(new_paths, new_labels))
+    rng.shuffle(combined)
+
+    new_paths, new_labels = zip(*combined)
+
+    return list(new_paths), list(new_labels)
 
 
 def _can_stratify(labels: List[int] | np.ndarray) -> bool:
@@ -281,30 +380,32 @@ def _numpy_augment_train(image_chw: np.ndarray) -> np.ndarray:
     return aug.astype(np.float32)
 
 
-def _numpy_preprocess_only(image_chw: np.ndarray) -> np.ndarray:
-    x = image_chw.astype(np.float32)
-    return preprocess_input(x)
+def _make_tf_augment_train(preprocess_fn: Callable[[np.ndarray], np.ndarray]):
+    def _tf_augment_train(image: tf.Tensor, label: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
+        def _fn(img: np.ndarray) -> np.ndarray:
+            a = _numpy_augment_train(img)
+            return preprocess_fn(a)
+
+        out = tf.numpy_function(_fn, [image], tf.float32)
+        out.set_shape([IMG_SIZE[0], IMG_SIZE[1], 3])
+        label = tf.reshape(label, [])
+        return out, label
+
+    return _tf_augment_train
 
 
-def _tf_augment_train(image: tf.Tensor, label: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
-    def _fn(img: np.ndarray) -> np.ndarray:
-        a = _numpy_augment_train(img)
-        return preprocess_input(a)
+def _make_tf_preprocess_eval(preprocess_fn: Callable[[np.ndarray], np.ndarray]):
+    def _tf_preprocess_eval(image: tf.Tensor, label: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
+        def _fn(img: np.ndarray) -> np.ndarray:
+            x = img.astype(np.float32)
+            return preprocess_fn(x)
 
-    out = tf.numpy_function(_fn, [image], tf.float32)
-    out.set_shape([IMG_SIZE[0], IMG_SIZE[1], 3])
-    label = tf.reshape(label, [])
-    return out, label
+        out = tf.numpy_function(_fn, [image], tf.float32)
+        out.set_shape([IMG_SIZE[0], IMG_SIZE[1], 3])
+        label = tf.reshape(label, [])
+        return out, label
 
-
-def _tf_preprocess_eval(image: tf.Tensor, label: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
-    def _fn(img: np.ndarray) -> np.ndarray:
-        return _numpy_preprocess_only(img)
-
-    out = tf.numpy_function(_fn, [image], tf.float32)
-    out.set_shape([IMG_SIZE[0], IMG_SIZE[1], 3])
-    label = tf.reshape(label, [])
-    return out, label
+    return _tf_preprocess_eval
 
 
 def _make_dataset_from_paths(
@@ -313,6 +414,7 @@ def _make_dataset_from_paths(
     batch_size: int,
     training: bool,
     shuffle: bool,
+    preprocess_fn: Callable[[np.ndarray], np.ndarray],
 ) -> tf.data.Dataset:
     path_ds = tf.data.Dataset.from_tensor_slices((paths, labels))
 
@@ -332,12 +434,12 @@ def _make_dataset_from_paths(
 
     if training:
         ds = ds.map(
-            _tf_augment_train,
+            _make_tf_augment_train(preprocess_fn),
             num_parallel_calls=tf.data.AUTOTUNE,
         )
     else:
         ds = ds.map(
-            _tf_preprocess_eval,
+            _make_tf_preprocess_eval(preprocess_fn),
             num_parallel_calls=tf.data.AUTOTUNE,
         )
 
@@ -350,13 +452,24 @@ def get_datasets(
     batch_size: int = 32,
     *,
     include_train: bool = True,
+    balance_train: bool | None = None,
+    balance_max_ratio: float | None = None,
+    backbone: str = "mobilenet_v1",
 ) -> Tuple[tf.data.Dataset, tf.data.Dataset, tf.data.Dataset, dict[str, Any]]:
     """
     Returns train_ds, val_ds, test_ds (may be empty), meta dict with num_classes and names.
     Labels in datasets are sparse integers; use tf.one_hot in train.py if needed.
 
     Set include_train=False for inference-only paths (e.g. evaluate, PTQ rep dataset) to skip
-    building the augmented training pipeline.
+    building the augmented training pipeline and to skip train rebalancing work.
+
+    balance_train: if None, uses env BALANCE_TRAIN (default on unless 0/false/no/off).
+    balance_max_ratio: if None, uses env BALANCE_MAX_RATIO or DEFAULT_BALANCE_MAX_RATIO.
+    Rebalancing is skipped when include_train is False, when balance_train is False,
+    or when balance_max_ratio <= 0.
+
+    meta after this call includes train paths/labels actually used for train_ds (post-balance),
+    plus train_num_samples_raw / train_num_samples_effective, and backbone.
     """
     root = Path(data_root or os.environ.get("DATA_ROOT", "data")).resolve()
     meta = discover_dataset(root)
@@ -364,12 +477,35 @@ def get_datasets(
         list(meta["class_names"]),
         Path(os.environ.get("ARTIFACTS_DIR", "artifacts")) / "classes.json",
     )
-    tr_paths, tr_y = meta["train"]
+    tr_paths_raw, tr_y_raw = meta["train"]
+    raw_n = len(tr_paths_raw)
+
+    if balance_train is None:
+        balance_train = _env_balance_train_enabled()
+    if balance_max_ratio is None:
+        max_ratio = _env_balance_max_ratio()
+    else:
+        max_ratio = float(balance_max_ratio)
+
+    do_balance = bool(include_train and balance_train and max_ratio > 0)
+    if do_balance:
+        tr_paths, tr_y = _balance_train_data(tr_paths_raw, tr_y_raw, max_ratio=max_ratio)
+    else:
+        tr_paths, tr_y = tr_paths_raw, tr_y_raw
+
+    meta["train"] = (tr_paths, tr_y)
+    meta["train_num_samples_raw"] = int(raw_n)
+    meta["train_num_samples_effective"] = int(len(tr_paths))
+    meta["backbone"] = backbone
+
+    preprocess_fn = preprocess_for_backbone(backbone)
     va_paths, va_y = meta["val"]
     te_paths, te_y = meta["test"]
 
     if include_train:
-        train_ds = _make_dataset_from_paths(tr_paths, tr_y, batch_size, training=True, shuffle=True)
+        train_ds = _make_dataset_from_paths(
+            tr_paths, tr_y, batch_size, training=True, shuffle=True, preprocess_fn=preprocess_fn
+        )
     else:
         train_ds = tf.data.Dataset.from_tensor_slices(
             (
@@ -377,21 +513,45 @@ def get_datasets(
                 np.zeros((0,), dtype=np.int32),
             )
         ).batch(batch_size, drop_remainder=False)
-    val_ds = _make_dataset_from_paths(va_paths, va_y, batch_size, training=False, shuffle=False)
+    val_ds = _make_dataset_from_paths(
+        va_paths, va_y, batch_size, training=False, shuffle=False, preprocess_fn=preprocess_fn
+    )
 
     if te_paths:
-        test_ds = _make_dataset_from_paths(te_paths, te_y, batch_size, training=False, shuffle=False)
+        test_ds = _make_dataset_from_paths(
+            te_paths, te_y, batch_size, training=False, shuffle=False, preprocess_fn=preprocess_fn
+        )
     else:
         # reuse validation as test for smoke runs
-        test_ds = _make_dataset_from_paths(va_paths, va_y, batch_size, training=False, shuffle=False)
+        test_ds = _make_dataset_from_paths(
+            va_paths, va_y, batch_size, training=False, shuffle=False, preprocess_fn=preprocess_fn
+        )
 
     return train_ds, val_ds, test_ds, meta
+
+
+def ensure_validation_nonempty(meta: dict[str, Any]) -> None:
+    """
+    Training and QAT use val_accuracy / val_ds; fail fast if the validation split has no images.
+
+    Raises:
+        ValueError: if meta["val"] has zero paths.
+    """
+    paths, _labels = meta.get("val", ([], []))
+    if len(paths) == 0:
+        raise ValueError(
+            "Validation split is empty: add data/val/<class_name>/images, or use only "
+            "data/train/ without data/test/ so discover_dataset can build a stratified "
+            "70/15/15 train/val/test split. See discover_dataset in data_loader.py."
+        )
 
 
 def representative_dataset_from_val(
     data_root: str | Path | None = None,
     max_samples: int = 150,
     batch_size: int = 1,
+    *,
+    backbone: str = "mobilenet_v1",
 ) -> Iterator[list[np.ndarray]]:
     """
     Representative inputs for TFLite int8 calibration from the validation split.
@@ -403,7 +563,10 @@ def representative_dataset_from_val(
     Stops after at least max_samples images have been covered (counting batch rows).
     """
     _, val_ds, _, _ = get_datasets(
-        data_root=data_root, batch_size=batch_size, include_train=False
+        data_root=data_root,
+        batch_size=batch_size,
+        include_train=False,
+        backbone=backbone,
     )
     seen = 0
     for xb, _ in val_ds:
@@ -414,13 +577,14 @@ def representative_dataset_from_val(
         seen += int(xb.shape[0])
 
 
-def load_image_file_preprocess(path: str | Path) -> np.ndarray:
+def load_image_file_preprocess(path: str | Path, backbone: str = "mobilenet_v1") -> np.ndarray:
     """Load image from disk; return shape (1, 224, 224, 3) float32 after preprocess_input."""
+    preprocess_fn = preprocess_for_backbone(backbone)
     data = tf.io.read_file(str(path))
     image = tf.image.decode_image(data, channels=3, expand_animations=False)
     image.set_shape([None, None, 3])
     image = tf.image.resize(image, IMG_SIZE)
     image = tf.cast(image, tf.float32)
     arr = image.numpy()
-    out = preprocess_input(arr.astype(np.float32))
+    out = preprocess_fn(arr.astype(np.float32))
     return np.expand_dims(out.astype(np.float32), 0)
